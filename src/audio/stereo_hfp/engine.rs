@@ -69,7 +69,9 @@ pub(crate) enum HighStereoEngageOutcome {
     Engaged {
         sample_rate: f64,
     },
-    /// Output is already in `'tsco'` (another app's mic session); `btfo = 1` would be ignored.
+    /// Output is already in `'tsco'` and its input is busy (another app's mic
+    /// session), or `btfo = 0` did not return a stale idle SCO to A2DP; the
+    /// upgrade is skipped this open.
     WaitingForA2dp,
     /// `btfo = 1` never reached `'tsco'` within the timeout and was released.
     ScoTimeout,
@@ -509,17 +511,28 @@ impl Worker {
             self.remove_and_notify_waiters(output_id);
         }
 
+        let mut recovered_from_stale_sco = false;
         if profile == Some(BluetoothAudioProfile::Sco.raw()) {
             // A warm SCO left behind by an earlier low-stereo handoff keeps
             // `btfo = 1` ignored, so release to A2DP once when nothing is
             // capturing on this input and re-request the upgrade. Another
-            // app's mic session stays untouched.
-            if self.hardware.is_running_somewhere(input_id) {
+            // app's mic session stays untouched. The input-idle wait matches
+            // release: Hex's own stream is closed just before this open, and
+            // `IsRunningSomewhere` can lag that close by a frame or two.
+            let unified_device = input_id == output_id;
+            let input_idle = input_id == 0
+                || poll(
+                    self.timing.input_idle_poll_interval,
+                    self.timing.input_idle_timeout,
+                    || !self.hardware.is_input_running(input_id, unified_device),
+                );
+            if !input_idle {
                 return HighStereoEngageOutcome::WaitingForA2dp;
             }
+            sleep_if_nonzero(self.timing.post_input_idle_settle);
             let status = self.hardware.set_bluetooth_format(output_id, FORMAT_A2DP);
             if status != 0 {
-                return HighStereoEngageOutcome::Failed(status);
+                return HighStereoEngageOutcome::WaitingForA2dp;
             }
             let reached_a2dp = poll(
                 self.timing.a2dp_poll_interval,
@@ -532,6 +545,7 @@ impl Worker {
             if !reached_a2dp {
                 return HighStereoEngageOutcome::WaitingForA2dp;
             }
+            recovered_from_stale_sco = true;
         }
 
         // Attempt the upgrade even while the output is playing. Skipping here
@@ -541,7 +555,8 @@ impl Worker {
         // transition (and its volume handoff) under Hex's control; a headset
         // that still settles below 48 kHz is reported through `sample_rate`
         // and retried once playback pauses.
-        self.volume.prepare_for_entry(output_id);
+        self.volume
+            .prepare_for_entry(output_id, !recovered_from_stale_sco);
         if !self.generations.is_current(output_id, generation) {
             self.volume.reset(output_id);
             return HighStereoEngageOutcome::Cancelled;

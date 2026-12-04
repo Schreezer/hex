@@ -2,11 +2,13 @@
 //!
 //! Apple's `BTAudioHALPlugin.driver` exposes four undocumented CoreAudio
 //! properties on paired Bluetooth output devices (`shsp`, `shen`, `btfo`,
-//! `avcp`). Writing `btfo = 1` while the output device is idle and in A2DP
-//! (`tacl`) switches the headset into 48 kHz Stereo HFP (`tsco`) instead of
-//! 16 kHz mono or 24 kHz Low Stereo SCO, keeping music in full-range stereo
-//! while the microphone stays warm under **Labs › Keep Bluetooth microphone
-//! warm**.
+//! `avcp`). Writing `btfo = 1` while the output is in A2DP (`tacl`) switches
+//! the headset into 48 kHz Stereo HFP (`tsco`) instead of 16 kHz mono or
+//! 24 kHz Low Stereo SCO, keeping music in full-range stereo while the
+//! microphone stays warm under **Labs › Keep Bluetooth microphone warm**.
+//! macOS 27 keeps 48 kHz even when playback is already running; where a
+//! headset still settles at 24 kHz the lease reports that rate and the policy
+//! retries once playback pauses.
 //!
 //! Adapted from Airband (MIT, https://tangled.org/kaeden.codes/airband).
 
@@ -268,9 +270,9 @@ mod session {
     /// Bluetooth dictation stream.
     pub(crate) enum StereoHfpPrepareResult {
         Engaged(StereoHfpLease),
-        /// Headset supports Stereo HFP, but its paired output was busy (or
-        /// another app held SCO) so this open fell back to the default profile
-        /// and should retry once playback on `output_id` stops.
+        /// The headset was already in SCO (another app's mic session, or a
+        /// stale handoff) so the upgrade was skipped; retry once it returns
+        /// to A2DP.
         BusyFallback {
             output_id: u32,
             unified_device: bool,
@@ -381,7 +383,7 @@ mod session {
             HighStereoEngageOutcome::WaitingForA2dp => {
                 tracing::debug!(
                     output_id = pair.output_id,
-                    "Bluetooth output is already in SCO; skipping btfo=1"
+                    "Bluetooth input is still busy or btfo=0 did not reach A2DP; waiting before btfo=1"
                 );
                 StereoHfpPrepareResult::BusyFallback {
                     output_id: pair.output_id,

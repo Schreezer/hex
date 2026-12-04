@@ -28,6 +28,7 @@ struct HeadsetState {
     virtual_volume: f32,
     ignore_btfo_enable: bool,
     ignore_btfo_disable: bool,
+    fail_btfo_disable: bool,
     fail_right_channel: bool,
     flip_profile_after_left_write: bool,
     btfo_writes: Vec<u32>,
@@ -48,6 +49,7 @@ impl HeadsetState {
             virtual_volume: initial_volume,
             ignore_btfo_enable: false,
             ignore_btfo_disable: false,
+            fail_btfo_disable: false,
             fail_right_channel: false,
             flip_profile_after_left_write: false,
             btfo_writes: Vec::new(),
@@ -182,6 +184,9 @@ impl BluetoothAudioHardware for MultiHeadsetHardware {
                 if h.input_running {
                     h.btfo_ignored_while_input_running += 1;
                     return 0;
+                }
+                if h.fail_btfo_disable {
+                    return -2;
                 }
                 if h.ignore_btfo_disable {
                     return 0;
@@ -768,6 +773,108 @@ fn engage_releases_a_stale_idle_sco_before_upgrading() {
             vec![FORMAT_A2DP, FORMAT_STEREO_HFP],
             "a stale idle SCO must return to A2DP before btfo=1 can upgrade it"
         );
+    });
+}
+
+#[test]
+fn stale_sco_recovery_keeps_saved_a2dp_volume_over_raised_sco_level() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.4375)]);
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
+    assert!(matches!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::Engaged { .. }
+    ));
+    engine.release_lease_sync(OUTPUT_A, "settle saved A2DP volume");
+    thread::sleep(Duration::from_millis(35));
+
+    // macOS raised the SCO level to 0.5 before the link went stale.
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.sample_rate = 24_000.0;
+        h.left_volume = 0.5;
+        h.right_volume = 0.5;
+        h.virtual_volume = 0.5;
+    });
+
+    assert_eq!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::Engaged {
+            sample_rate: 48_000.0
+        }
+    );
+    hw.with_headset(OUTPUT_A, |h| {
+        assert!(
+            (h.left_volume - 0.4375).abs() < 0.02 && (h.right_volume - 0.4375).abs() < 0.02,
+            "recovery must reassert the saved A2DP level, not the raised SCO 0.5, got L={} R={}",
+            h.left_volume,
+            h.right_volume
+        );
+    });
+}
+
+#[test]
+fn stale_sco_on_unified_device_recovers_while_playback_continues() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, OUTPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.sample_rate = 24_000.0;
+        h.output_running = true;
+        h.input_running = false;
+    });
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
+    // Playback on the unified device must not read as input activity.
+    assert_eq!(
+        engine.engage_sync(OUTPUT_A, OUTPUT_A),
+        HighStereoEngageOutcome::Engaged {
+            sample_rate: 24_000.0
+        }
+    );
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(
+            h.btfo_writes,
+            vec![FORMAT_A2DP, FORMAT_STEREO_HFP],
+            "unified-device playback should not block stale SCO recovery"
+        );
+    });
+}
+
+#[test]
+fn stale_sco_that_stays_in_sco_reports_waiting_for_a2dp() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.sample_rate = 24_000.0;
+        h.ignore_btfo_disable = true;
+    });
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
+    assert_eq!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::WaitingForA2dp
+    );
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(h.btfo_writes, vec![FORMAT_A2DP]);
+    });
+}
+
+#[test]
+fn stale_sco_release_error_reports_waiting_for_a2dp_instead_of_failing_the_open() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.sample_rate = 24_000.0;
+        h.fail_btfo_disable = true;
+    });
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
+    assert_eq!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::WaitingForA2dp
+    );
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(h.btfo_writes, vec![FORMAT_A2DP]);
     });
 }
 

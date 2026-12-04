@@ -11,10 +11,11 @@
 //! closes it at `0 s` before resuming, and a quiet room holds a `20 s` burst
 //! window. With **Labs › Keep Bluetooth microphone warm**
 //! (`labs.keep_bluetooth_mic_warm`) on, Hex keeps the Bluetooth input open
-//! across dictations (deferring idle startup while Stereo HFP output audio is
-//! playing so `btfo = 1` lands in 48 kHz rather than 24 kHz) so every
-//! utterance starts in `<100 ms` without profile switching or spatial
-//! recentering.
+//! across dictations so every utterance starts in `<100 ms` without profile
+//! switching or spatial recentering. An idle open waits while Stereo HFP
+//! output is playing so ambient music is not pulled into call audio before a
+//! dictation needs the microphone; a dictation open upgrades the link ahead
+//! of the capture.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -399,6 +400,11 @@ impl super::Owner {
                 if !self.input.needs_stereo_hfp_upgrade() {
                     self.bluetooth_policy.next_busy_upgrade_at = None;
                     self.bluetooth_policy.busy_upgrade_backoff = None;
+                    // A lease that reached 48 kHz clears the one-shot guard:
+                    // a later degraded open (for example a hotkey during
+                    // playback on a system that settles at 24 kHz) may retry
+                    // once more when playback pauses.
+                    self.bluetooth_policy.degraded_recovery_used = false;
                 } else {
                     let is_busy_fallback = self.input.is_stereo_hfp_busy_fallback();
                     let retry_allowed = if is_busy_fallback {

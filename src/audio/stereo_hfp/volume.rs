@@ -278,6 +278,10 @@ struct ScheduledEvent {
 enum VolumeCommand {
     PrepareForEntry {
         output_id: u32,
+        /// Whether the live level may replace the saved A2DP level. A stale
+        /// SCO recovery keeps the saved level because the live value can
+        /// still be the raised SCO level macOS applied.
+        resnapshot: bool,
         reply: SyncSender<()>,
     },
     ApplySavedVolumeForIdleEntry {
@@ -335,14 +339,18 @@ impl StereoHfpVolumeController {
         Self { sender }
     }
 
-    pub(crate) fn prepare_for_entry(&self, output_id: u32) {
+    pub(crate) fn prepare_for_entry(&self, output_id: u32, resnapshot: bool) {
         if output_id == 0 {
             return;
         }
         let (reply, rx) = mpsc::sync_channel(1);
         if self
             .sender
-            .send(VolumeCommand::PrepareForEntry { output_id, reply })
+            .send(VolumeCommand::PrepareForEntry {
+                output_id,
+                resnapshot,
+                reply,
+            })
             .is_ok()
         {
             let _ = rx.recv();
@@ -494,8 +502,12 @@ impl VolumeWorker {
 
     fn handle(&mut self, command: VolumeCommand) {
         match command {
-            VolumeCommand::PrepareForEntry { output_id, reply } => {
-                self.prepare_for_entry(output_id);
+            VolumeCommand::PrepareForEntry {
+                output_id,
+                resnapshot,
+                reply,
+            } => {
+                self.prepare_for_entry(output_id, resnapshot);
                 let _ = reply.send(());
             }
             VolumeCommand::ApplySavedVolumeForIdleEntry { output_id, reply } => {
@@ -619,7 +631,7 @@ impl VolumeWorker {
         });
     }
 
-    fn prepare_for_entry(&mut self, output_id: u32) {
+    fn prepare_for_entry(&mut self, output_id: u32, resnapshot: bool) {
         self.cancel_scheduled_for(output_id);
         let current_profile = self.hardware.current_audio_profile(output_id);
         let current_centered =
@@ -645,10 +657,12 @@ impl VolumeWorker {
         }
         // Snapshot the headset's actual A2DP level (including 0.0 / muted and
         // any intentional L/R channel balance) whenever Hex is not currently
-        // fading or suppressing output.
+        // fading or suppressing output. A recovery that just forced A2DP keeps
+        // the level saved before the profile left A2DP: the live read can
+        // still be the raised SCO level macOS applied before it restores.
         if !suppressed
             && !dev.is_faded_out
-            && (current_profile == Some(BluetoothAudioProfile::A2dp.raw())
+            && ((resnapshot && current_profile == Some(BluetoothAudioProfile::A2dp.raw()))
                 || dev.saved_a2dp_volume.is_none())
             && let Some(vol) = live_vol
         {
