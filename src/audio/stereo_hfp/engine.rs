@@ -69,8 +69,6 @@ pub(crate) enum HighStereoEngageOutcome {
     Engaged {
         sample_rate: f64,
     },
-    /// Output IO is running; writing `btfo = 1` now would land in 24 kHz Low Stereo.
-    OutputBusy,
     /// Output is already in `'tsco'` (another app's mic session); `btfo = 1` would be ignored.
     WaitingForA2dp,
     /// `btfo = 1` never reached `'tsco'` within the timeout and was released.
@@ -512,13 +510,37 @@ impl Worker {
         }
 
         if profile == Some(BluetoothAudioProfile::Sco.raw()) {
-            return HighStereoEngageOutcome::WaitingForA2dp;
+            // A warm SCO left behind by an earlier low-stereo handoff keeps
+            // `btfo = 1` ignored, so release to A2DP once when nothing is
+            // capturing on this input and re-request the upgrade. Another
+            // app's mic session stays untouched.
+            if self.hardware.is_running_somewhere(input_id) {
+                return HighStereoEngageOutcome::WaitingForA2dp;
+            }
+            let status = self.hardware.set_bluetooth_format(output_id, FORMAT_A2DP);
+            if status != 0 {
+                return HighStereoEngageOutcome::Failed(status);
+            }
+            let reached_a2dp = poll(
+                self.timing.a2dp_poll_interval,
+                self.timing.a2dp_wait_timeout,
+                || {
+                    self.hardware.current_audio_profile(output_id)
+                        == Some(BluetoothAudioProfile::A2dp.raw())
+                },
+            );
+            if !reached_a2dp {
+                return HighStereoEngageOutcome::WaitingForA2dp;
+            }
         }
 
-        if self.hardware.is_running_somewhere(output_id) {
-            return HighStereoEngageOutcome::OutputBusy;
-        }
-
+        // Attempt the upgrade even while the output is playing. Skipping here
+        // let macOS switch to Low Stereo HFP on its own when the microphone
+        // opened, which both dropped the stream at 24 kHz and let the OS
+        // raise the headset's SCO volume. Writing `btfo = 1` first keeps the
+        // transition (and its volume handoff) under Hex's control; a headset
+        // that still settles below 48 kHz is reported through `sample_rate`
+        // and retried once playback pauses.
         self.volume.prepare_for_entry(output_id);
         if !self.generations.is_current(output_id, generation) {
             self.volume.reset(output_id);

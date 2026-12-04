@@ -378,16 +378,6 @@ mod session {
                     sample_rate,
                 })
             }
-            HighStereoEngageOutcome::OutputBusy => {
-                tracing::debug!(
-                    output_id = pair.output_id,
-                    "Bluetooth output is playing; skipping Stereo HFP upgrade to avoid 24 kHz fallback"
-                );
-                StereoHfpPrepareResult::BusyFallback {
-                    output_id: pair.output_id,
-                    unified_device: pair.output_id == pair.input_id,
-                }
-            }
             HighStereoEngageOutcome::WaitingForA2dp => {
                 tracing::debug!(
                     output_id = pair.output_id,

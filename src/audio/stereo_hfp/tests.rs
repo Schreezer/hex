@@ -712,25 +712,63 @@ fn sco_timeout_releases_btfo_and_never_returns_engaged() {
 }
 
 #[test]
-fn engage_refuses_while_output_playing_or_already_in_sco() {
+fn engage_attempts_upgrade_while_output_is_playing() {
     let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
     hw.with_headset(OUTPUT_A, |h| h.output_running = true);
     let engine = build_engine(hw.clone(), TestSuppression::none());
 
+    // Playing output used to skip `btfo = 1`, which let macOS drop the
+    // headset into 24 kHz on its own when the mic opened; the upgrade is
+    // attempted now so the transition runs under Hex's volume handoff.
     assert_eq!(
         engine.engage_sync(OUTPUT_A, INPUT_A),
-        HighStereoEngageOutcome::OutputBusy
+        HighStereoEngageOutcome::Engaged {
+            sample_rate: 24_000.0
+        }
     );
     hw.with_headset(OUTPUT_A, |h| {
-        assert!(h.btfo_writes.is_empty());
-        h.output_running = false;
-        h.profile = BluetoothAudioProfile::Sco.raw();
+        assert_eq!(h.btfo_writes, vec![FORMAT_STEREO_HFP]);
     });
+}
+
+#[test]
+fn engage_waits_for_a2dp_while_another_app_holds_the_mic() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.input_running = true;
+    });
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
     assert_eq!(
         engine.engage_sync(OUTPUT_A, INPUT_A),
         HighStereoEngageOutcome::WaitingForA2dp
     );
     hw.with_headset(OUTPUT_A, |h| assert!(h.btfo_writes.is_empty()));
+}
+
+#[test]
+fn engage_releases_a_stale_idle_sco_before_upgrading() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.sample_rate = 24_000.0;
+    });
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
+    assert_eq!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::Engaged {
+            sample_rate: 48_000.0
+        }
+    );
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(
+            h.btfo_writes,
+            vec![FORMAT_A2DP, FORMAT_STEREO_HFP],
+            "a stale idle SCO must return to A2DP before btfo=1 can upgrade it"
+        );
+    });
 }
 
 #[test]
