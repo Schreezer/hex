@@ -29,6 +29,7 @@ struct HeadsetState {
     ignore_btfo_enable: bool,
     ignore_btfo_disable: bool,
     fail_btfo_disable: bool,
+    a2dp_volume_after_disable: Option<f32>,
     fail_right_channel: bool,
     flip_profile_after_left_write: bool,
     btfo_writes: Vec<u32>,
@@ -50,6 +51,7 @@ impl HeadsetState {
             ignore_btfo_enable: false,
             ignore_btfo_disable: false,
             fail_btfo_disable: false,
+            a2dp_volume_after_disable: None,
             fail_right_channel: false,
             flip_profile_after_left_write: false,
             btfo_writes: Vec::new(),
@@ -193,6 +195,11 @@ impl BluetoothAudioHardware for MultiHeadsetHardware {
                 }
                 h.profile = BluetoothAudioProfile::A2dp.raw();
                 h.sample_rate = 48_000.0;
+                if let Some(level) = h.a2dp_volume_after_disable {
+                    h.left_volume = level;
+                    h.right_volume = level;
+                    h.virtual_volume = level;
+                }
             }
         }
         self.notify(device_id);
@@ -314,6 +321,8 @@ fn fast_timing() -> HighStereoTimingConfig {
         post_input_idle_settle: Duration::ZERO,
         a2dp_poll_interval: Duration::from_millis(2),
         a2dp_wait_timeout: Duration::from_millis(30),
+        a2dp_volume_restore_poll_interval: Duration::from_millis(2),
+        a2dp_volume_restore_timeout: Duration::from_millis(20),
         sco_poll_interval: Duration::from_millis(2),
         sco_wait_timeout: Duration::from_millis(30),
         post_sco_settle: Duration::ZERO,
@@ -807,6 +816,46 @@ fn stale_sco_recovery_keeps_saved_a2dp_volume_over_raised_sco_level() {
         assert!(
             (h.left_volume - 0.4375).abs() < 0.02 && (h.right_volume - 0.4375).abs() < 0.02,
             "recovery must reassert the saved A2DP level, not the raised SCO 0.5, got L={} R={}",
+            h.left_volume,
+            h.right_volume
+        );
+    });
+}
+
+#[test]
+fn stale_sco_recovery_takes_a_newer_a2dp_level_restored_by_macos() {
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.4375)]);
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+
+    assert!(matches!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::Engaged { .. }
+    ));
+    engine.release_lease_sync(OUTPUT_A, "settle saved A2DP volume");
+    thread::sleep(Duration::from_millis(35));
+
+    // The user raised A2DP to 0.8 while listening on their own; a call left a
+    // stale SCO whose raised level reads 0.85, and macOS restores 0.8 on
+    // btfo=0. The restored level must replace the older saved 0.4375.
+    hw.with_headset(OUTPUT_A, |h| {
+        h.profile = BluetoothAudioProfile::Sco.raw();
+        h.sample_rate = 24_000.0;
+        h.left_volume = 0.85;
+        h.right_volume = 0.85;
+        h.virtual_volume = 0.85;
+        h.a2dp_volume_after_disable = Some(0.8);
+    });
+
+    assert_eq!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::Engaged {
+            sample_rate: 48_000.0
+        }
+    );
+    hw.with_headset(OUTPUT_A, |h| {
+        assert!(
+            (h.left_volume - 0.8).abs() < 0.02 && (h.right_volume - 0.8).abs() < 0.02,
+            "recovery must prefer the A2DP level macOS restored over a stale saved one, got L={} R={}",
             h.left_volume,
             h.right_volume
         );

@@ -36,6 +36,10 @@ pub(crate) struct HighStereoTimingConfig {
     pub(crate) post_input_idle_settle: Duration,
     pub(crate) a2dp_poll_interval: Duration,
     pub(crate) a2dp_wait_timeout: Duration,
+    /// Bounded wait for macOS to reapply the A2DP level after a forced
+    /// `btfo = 0` out of a stale SCO; a moved level is the user's current one.
+    pub(crate) a2dp_volume_restore_poll_interval: Duration,
+    pub(crate) a2dp_volume_restore_timeout: Duration,
     pub(crate) sco_poll_interval: Duration,
     pub(crate) sco_wait_timeout: Duration,
     pub(crate) post_sco_settle: Duration,
@@ -53,6 +57,8 @@ impl Default for HighStereoTimingConfig {
             post_input_idle_settle: Duration::from_millis(60),
             a2dp_poll_interval: Duration::from_millis(20),
             a2dp_wait_timeout: Duration::from_secs(1),
+            a2dp_volume_restore_poll_interval: Duration::from_millis(20),
+            a2dp_volume_restore_timeout: Duration::from_millis(500),
             sco_poll_interval: Duration::from_millis(25),
             sco_wait_timeout: Duration::from_millis(1500),
             post_sco_settle: Duration::from_millis(60),
@@ -511,25 +517,28 @@ impl Worker {
             self.remove_and_notify_waiters(output_id);
         }
 
-        let mut recovered_from_stale_sco = false;
+        let mut resnapshot_entry_volume = true;
         if profile == Some(BluetoothAudioProfile::Sco.raw()) {
             // A warm SCO left behind by an earlier low-stereo handoff keeps
             // `btfo = 1` ignored, so release to A2DP once when nothing is
             // capturing on this input and re-request the upgrade. Another
-            // app's mic session stays untouched. The input-idle wait matches
-            // release: Hex's own stream is closed just before this open, and
-            // `IsRunningSomewhere` can lag that close by a frame or two.
+            // app's mic session stays untouched. Hex's own stream is closed
+            // just before this open, so a busy read gets one settle to let
+            // `IsRunningSomewhere` catch up rather than the full release wait.
             let unified_device = input_id == output_id;
-            let input_idle = input_id == 0
-                || poll(
-                    self.timing.input_idle_poll_interval,
-                    self.timing.input_idle_timeout,
-                    || !self.hardware.is_input_running(input_id, unified_device),
-                );
+            let input_idle =
+                input_id == 0 || !self.hardware.is_input_running(input_id, unified_device) || {
+                    sleep_if_nonzero(self.timing.post_input_idle_settle);
+                    !self.hardware.is_input_running(input_id, unified_device)
+                };
             if !input_idle {
                 return HighStereoEngageOutcome::WaitingForA2dp;
             }
-            sleep_if_nonzero(self.timing.post_input_idle_settle);
+            // While still in SCO the live level can be the raised SCO volume
+            // macOS applied, not the user's A2DP level. Read it before the
+            // flip, then wait for macOS to reapply the A2DP level: if it
+            // moved, the user's current level wins over the saved one.
+            let sco_level = self.hardware.get_virtual_main_volume(output_id);
             let status = self.hardware.set_bluetooth_format(output_id, FORMAT_A2DP);
             if status != 0 {
                 return HighStereoEngageOutcome::WaitingForA2dp;
@@ -545,7 +554,17 @@ impl Worker {
             if !reached_a2dp {
                 return HighStereoEngageOutcome::WaitingForA2dp;
             }
-            recovered_from_stale_sco = true;
+            resnapshot_entry_volume = sco_level.is_some_and(|sco| {
+                poll(
+                    self.timing.a2dp_volume_restore_poll_interval,
+                    self.timing.a2dp_volume_restore_timeout,
+                    || {
+                        self.hardware
+                            .get_virtual_main_volume(output_id)
+                            .is_some_and(|level| (level - sco).abs() > 0.005)
+                    },
+                )
+            });
         }
 
         // Attempt the upgrade even while the output is playing. Skipping here
@@ -556,7 +575,7 @@ impl Worker {
         // that still settles below 48 kHz is reported through `sample_rate`
         // and retried once playback pauses.
         self.volume
-            .prepare_for_entry(output_id, !recovered_from_stale_sco);
+            .prepare_for_entry(output_id, resnapshot_entry_volume);
         if !self.generations.is_current(output_id, generation) {
             self.volume.reset(output_id);
             return HighStereoEngageOutcome::Cancelled;
