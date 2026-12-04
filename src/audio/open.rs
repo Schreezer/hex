@@ -45,6 +45,11 @@ pub(super) struct OpenRequest {
     /// (dictation listener only; meetings keep computer/ALSA streams).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) allow_direct_airpods: bool,
+    /// Whether a Bluetooth dictation open may upgrade supported AirPods into
+    /// macOS 26+ 48 kHz Stereo HFP (dictation listener only, while
+    /// Labs › Keep Bluetooth microphone warm is on).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) allow_stereo_hfp: bool,
 }
 
 impl OpenRequest {
@@ -364,6 +369,7 @@ pub(super) fn open_configured_input(request: &OpenRequest) -> Result<Opened> {
             request.renegotiate_rate,
             request.voice_processing,
             request.voice_processing_fallback,
+            request.allow_stereo_hfp,
         )?;
         input.selection = plan.selection;
         // The ALSA default cannot name another PipeWire source, so Linux
@@ -470,6 +476,45 @@ pub(crate) fn bluetooth_idle_device(
     )
 }
 
+/// When dictation's configured input resolves to a Bluetooth microphone,
+/// returns its CoreAudio UID without opening any stream.
+#[cfg(target_os = "macos")]
+pub(crate) fn bluetooth_idle_device_uid(
+    device_override: Option<&str>,
+    selected_device: Option<&str>,
+) -> Option<String> {
+    if fixture::path().is_some() {
+        return None;
+    }
+    let host = cpal::default_host();
+    let (devices, names) = input_devices_of(&host).ok()?;
+    let default = default_input_of(&host);
+    let transports = devices.iter().map(transport).collect::<Vec<_>>();
+    let default_name = default.as_ref().map(|(_, name)| name.as_str());
+    let plan = resolve_input(
+        device_override,
+        selected_device,
+        &names,
+        default_name,
+        |index| transports[index],
+        current_route(),
+    )
+    .ok()?;
+    let device = match plan.target {
+        InputTarget::Named(index) | InputTarget::StandIn(index)
+            if transports[index] == Transport::Bluetooth =>
+        {
+            &devices[index]
+        }
+        InputTarget::SystemDefault => default
+            .as_ref()
+            .filter(|(device, _)| transport(device) == Transport::Bluetooth)
+            .map(|(device, _)| device)?,
+        _ => return None,
+    };
+    device.id().ok().map(|id| id.id().to_owned())
+}
+
 /// Opens `device` alone, or fails: never the system default or another
 /// input in its place, so nothing else is opened on the way.
 #[cfg(target_os = "macos")]
@@ -485,6 +530,7 @@ pub fn open_named_input(device: &str) -> Result<AudioInput> {
         voice_processing: false,
         voice_processing_fallback: false,
         allow_direct_airpods: false,
+        allow_stereo_hfp: false,
     })?;
     match opened {
         Opened::Input(input) if input.device_name == device => Ok(*input),
@@ -512,6 +558,7 @@ pub fn open_dictation_input(selected_device: Option<&str>) -> Result<AudioInput>
         voice_processing: false,
         voice_processing_fallback: false,
         allow_direct_airpods: false,
+        allow_stereo_hfp: false,
     })? {
         Opened::Input(input) => Ok(*input),
         Opened::Unchanged { .. } => Err(eyre!("nothing was open to keep")),
@@ -540,6 +587,7 @@ pub fn open_meeting_input(
         voice_processing: false,
         voice_processing_fallback: false,
         allow_direct_airpods: false,
+        allow_stereo_hfp: false,
     })
 }
 

@@ -718,15 +718,27 @@ impl Owner {
     }
 
     fn run(mut self) {
+        self.reconcile_input();
         loop {
             let next_command = match self.commands.try_recv() {
                 Ok(command) => Some(command),
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) if !self.input.is_active() => {
-                    let Ok(command) = self.commands.recv() else {
-                        break;
-                    };
-                    Some(command)
+                    if self.bluetooth_policy.waiting_for_idle_output() {
+                        match self.commands.recv_timeout(Duration::from_millis(200)) {
+                            Ok(command) => Some(command),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                self.reconcile_input();
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        let Ok(command) = self.commands.recv() else {
+                            break;
+                        };
+                        Some(command)
+                    }
                 }
                 Err(TryRecvError::Empty) => None,
             };
@@ -753,6 +765,7 @@ impl Owner {
     fn handle(&mut self, command: Command) -> bool {
         match command {
             Command::Start { at, kind, reply } => {
+                self.input.set_stereo_hfp_suppressed(false);
                 // Labs › Stop phrase: a new capture listens for the phrase
                 // from its own words.
                 self.stop_phrase = crate::dictation::stop_phrase::Detector::new();
@@ -861,9 +874,11 @@ impl Owner {
                 let _ = reply.send(());
             }
             Command::SelectMicrophone { revision, device } => {
-                let was_bluetooth = self.is_bluetooth();
-                self.input.request_selection(revision, device.as_deref());
-                self.after_selecting_microphone(was_bluetooth, device.as_deref());
+                if !self.try_defer_busy_bluetooth_selection(revision, device.as_deref()) {
+                    let was_bluetooth = self.is_bluetooth();
+                    self.input.request_selection(revision, device.as_deref());
+                    self.after_selecting_microphone(was_bluetooth, device.as_deref());
+                }
             }
             Command::SetReleaseWhileIdle(release) => {
                 let turning_warm = self.release_while_idle && !release;
@@ -874,7 +889,11 @@ impl Owner {
                 // stays closed until a press unless Keep Bluetooth microphone
                 // warm is on.
                 if turning_warm && !self.closes_for_bluetooth() && !self.capture_sink_open() {
-                    self.input.request_open();
+                    if self.is_bluetooth() && self.capture_idle() {
+                        self.request_idle_bluetooth_open();
+                    } else {
+                        self.input.request_open();
+                    }
                 }
             }
             Command::SetAway(away) => {
@@ -890,6 +909,11 @@ impl Owner {
             #[cfg(hex_capture)]
             Command::OpenCaptureSink { sink, since, reply } => {
                 self.capture_sink = Some(CaptureSink::new(sink, since));
+                // Base sink-only Stereo HFP suppression on the dictation slot:
+                // Screenshots' shortcut can still hold an unacknowledged
+                // pending input event while opening its sink.
+                self.input
+                    .set_stereo_hfp_suppressed(matches!(self.slot, CaptureSlot::Idle));
                 if !self.input.is_active() {
                     self.input.request_open();
                 }
@@ -900,6 +924,7 @@ impl Owner {
                 if self.capture_sink.is_some() && self.input.is_open() {
                     self.drain_through(through);
                 }
+                self.input.set_stereo_hfp_suppressed(false);
                 let _ = reply.send(self.capture_sink.take().map(CaptureSink::close));
             }
             Command::Shutdown => return false,

@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::process::Command;
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,62 @@ mod ducking;
 
 /// Mute's control: macOS's virtual main volume, which it keeps balanced.
 const VIRTUAL_MAIN_VOLUME: [u8; 4] = *b"vmvc";
+
+static SUPPRESSED_OUTPUTS: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+
+fn suppressed_outputs() -> &'static Mutex<HashMap<u32, usize>> {
+    SUPPRESSED_OUTPUTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// RAII token marking `device` as currently muted or ducked by Hex so Stereo
+/// HFP volume coordination never fights Hex's own recording effects.
+pub(super) struct OutputSuppressionToken(u32);
+
+impl OutputSuppressionToken {
+    pub(super) fn acquire(device: u32) -> Self {
+        let mut map = suppressed_outputs()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *map.entry(device).or_insert(0) += 1;
+        Self(device)
+    }
+}
+
+impl Drop for OutputSuppressionToken {
+    fn drop(&mut self) {
+        let mut map = suppressed_outputs()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = map.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Whether Hex's own recording environment currently mutes or ducks `device_id`.
+pub(crate) fn is_output_suppressed(device_id: u32) -> bool {
+    suppressed_outputs()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&device_id)
+        .is_some_and(|&count| count > 0)
+}
+
+/// Runs `write` while holding the per-output suppression lock if `device_id`
+/// is not currently muted or ducked by Hex, so Stereo HFP volume writes can
+/// never race `mute_output()` or `ducking::Output`.
+pub(crate) fn with_unsuppressed_output(device_id: u32, write: impl FnOnce() -> bool) -> bool {
+    let map = suppressed_outputs()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if map.get(&device_id).is_some_and(|&count| count > 0) {
+        return false;
+    }
+    write()
+}
 
 /// A media player Hex may pause while recording and resume afterwards.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -363,6 +419,12 @@ enum AudioBehaviorGuard {
     Muted {
         device: u32,
         previous: f32,
+        _suppression: OutputSuppressionToken,
+    },
+    /// Output was already silent when Mute started; hold suppression so Stereo
+    /// HFP entry reassertion cannot raise volume during recording.
+    AlreadySilent {
+        _suppression: OutputSuppressionToken,
     },
     Paused {
         players: Vec<MediaPlayer>,
@@ -414,13 +476,24 @@ impl AudioBehaviorGuard {
         }
         match behavior {
             RecordingAudioBehavior::Mute => match mute_output() {
-                Some((device, previous)) => {
+                MuteOutcome::Muted {
+                    device,
+                    previous,
+                    suppression,
+                } => {
                     tracing::info!(previous, "muted system output while recording");
                     // The write landed; this is when the output went silent.
                     send_report(report, CaptureInstant::now());
-                    Self::Muted { device, previous }
+                    Self::Muted {
+                        device,
+                        previous,
+                        _suppression: suppression,
+                    }
                 }
-                None => Self::None,
+                MuteOutcome::AlreadySilent { suppression } => Self::AlreadySilent {
+                    _suppression: suppression,
+                },
+                MuteOutcome::None => Self::None,
             },
             RecordingAudioBehavior::PauseMedia => {
                 let (players, players_at) = pause_media();
@@ -463,7 +536,9 @@ impl AudioBehaviorGuard {
 impl Drop for AudioBehaviorGuard {
     fn drop(&mut self) {
         match self {
-            Self::Muted { device, previous } => {
+            Self::Muted {
+                device, previous, ..
+            } => {
                 if output_volume(*device).is_some_and(|volume| volume <= SILENT_VOLUME)
                     && set_output_volume(*device, *previous)
                 {
@@ -480,7 +555,7 @@ impl Drop for AudioBehaviorGuard {
                 }
                 resume_media(players);
             }
-            Self::None => {}
+            Self::AlreadySilent { .. } | Self::None => {}
         }
     }
 }
@@ -493,13 +568,55 @@ fn muting_changes(previous: f32) -> bool {
     previous > SILENT_VOLUME
 }
 
-fn mute_output() -> Option<(u32, f32)> {
-    let device = default_output_device()?;
-    let previous = output_volume(device)?;
+enum MuteOutcome {
+    Muted {
+        device: u32,
+        previous: f32,
+        suppression: OutputSuppressionToken,
+    },
+    AlreadySilent {
+        suppression: OutputSuppressionToken,
+    },
+    None,
+}
+
+fn mute_output() -> MuteOutcome {
+    let Some(device) = default_output_device() else {
+        return MuteOutcome::None;
+    };
+    // Acquire suppression before reading/writing volume so Stereo HFP entry
+    // reassertion cannot raise volume while Mute is active, even when the
+    // device already reads silent.
+    let mut map = suppressed_outputs()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let count = map.entry(device).or_insert(0);
+    *count += 1;
+    let Some(previous) = output_volume(device) else {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&device);
+        }
+        return MuteOutcome::None;
+    };
     if !muting_changes(previous) {
-        return None;
+        return MuteOutcome::AlreadySilent {
+            suppression: OutputSuppressionToken(device),
+        };
     }
-    set_output_volume(device, 0.0).then_some((device, previous))
+    if set_output_volume(device, 0.0) {
+        MuteOutcome::Muted {
+            device,
+            previous,
+            suppression: OutputSuppressionToken(device),
+        }
+    } else {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&device);
+        }
+        MuteOutcome::None
+    }
 }
 
 fn read_property<T: Copy + Default>(

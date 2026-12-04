@@ -111,6 +111,10 @@ pub(super) fn open(path: &Path) -> Result<AudioInput> {
     );
     Ok(AudioInput {
         _stream: None,
+        #[cfg(target_os = "macos")]
+        _stereo_hfp: None,
+        #[cfg(target_os = "macos")]
+        stereo_hfp_busy_fallback_output: None,
         chunks,
         sample_rate,
         device_name: NAME.into(),

@@ -89,6 +89,7 @@ impl Control {
 struct Output {
     device: u32,
     control: Control,
+    _suppression: super::OutputSuppressionToken,
 }
 
 fn address(selector: [u8; 4], element: u32) -> AudioObjectPropertyAddress {
@@ -214,7 +215,12 @@ impl Output {
         let control = Control::select(channels, |selector, element| {
             scalar(device, address(selector, element))
         })?;
-        Some(Self { device, control })
+        let suppression = super::OutputSuppressionToken::acquire(device);
+        Some(Self {
+            device,
+            control,
+            _suppression: suppression,
+        })
     }
 }
 

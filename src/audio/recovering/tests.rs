@@ -1216,3 +1216,115 @@ fn a_dictation_press_retries_a_stalled_microphone_at_once() {
     ));
     assert_eq!(input.recovery.delay, delay);
 }
+
+#[test]
+fn stereo_hfp_voice_processing_bypass_does_not_poison_voice_isolation_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let bypass_next = Arc::new(AtomicBool::new(true));
+    let bypass_flag = bypass_next.clone();
+    let seen_fallback = Arc::new(AtomicBool::new(false));
+    let seen_fallback_clone = seen_fallback.clone();
+    let mut input = RecoveringAudioInput::with_opener_for_test(
+        None,
+        || 0,
+        move |request| {
+            if !bypass_flag.load(Ordering::Acquire) {
+                seen_fallback_clone.store(request.voice_processing_fallback, Ordering::Release);
+            }
+            let (mut stream, samples) = AudioInput::channel_for_test();
+            std::mem::forget(samples);
+            stream.device_name = "AirPods Pro".into();
+            stream.uid = Some("AA-BB:input".into());
+            stream.voice_path = if bypass_flag.load(Ordering::Acquire) {
+                VoicePath::StereoHfpBypass
+            } else {
+                VoicePath::VoiceProcessing
+            };
+            Ok(Opened::Input(Box::new(stream)))
+        },
+    );
+    input.request_voice_isolation(true, true);
+    input.request_open();
+    assert!(matches!(
+        settle(&mut input, true),
+        RecoveringAudioInputEvent::Reopened
+    ));
+    assert!(
+        !input.voice_isolation.is_fallback(),
+        "StereoHfpBypass must not record a sticky voice-processing failure"
+    );
+    // Idle reconcile accepts StereoHfpBypass while VoiceIsolation is active (no reopen loop).
+    input.request_voice_isolation(true, true);
+    assert!(!input.is_opening());
+
+    // A later open on the same headset without Stereo HFP still tries voice isolation.
+    bypass_next.store(false, Ordering::Release);
+    input.close();
+    input.request_open();
+    assert!(matches!(
+        settle(&mut input, true),
+        RecoveringAudioInputEvent::Reopened
+    ));
+    assert!(
+        !seen_fallback.load(Ordering::Acquire),
+        "later non-Stereo-HFP open must not receive voice_processing_fallback=true"
+    );
+
+    // If Voice Isolation already had a remembered fallback, StereoHfpBypass is
+    // still accepted on idle reconcile (no reopen loop) and preserves fallback.
+    input
+        .voice_isolation
+        .mark_fallback("simulated prior failure");
+    bypass_next.store(true, Ordering::Release);
+    input.close();
+    input.request_open();
+    assert!(matches!(
+        settle(&mut input, true),
+        RecoveringAudioInputEvent::Reopened
+    ));
+    assert!(input.voice_isolation.is_fallback());
+    input.request_voice_isolation(true, true);
+    assert!(
+        !input.is_opening(),
+        "StereoHfpBypass must match VoiceIsolation::Fallback without reopening"
+    );
+}
+
+#[test]
+fn capture_sink_open_suppresses_stereo_hfp_across_replacements() {
+    let seen_allow_stereo_hfp = Arc::new(AtomicBool::new(true));
+    let seen = seen_allow_stereo_hfp.clone();
+    let mut input = RecoveringAudioInput::with_opener_for_test(
+        None,
+        || 0,
+        move |request| {
+            seen.store(request.allow_stereo_hfp, Ordering::Release);
+            let (stream, samples) = AudioInput::channel_for_test();
+            std::mem::forget(samples);
+            Ok(Opened::Input(Box::new(stream)))
+        },
+    );
+    input.set_stereo_hfp_suppressed(true);
+    input.request_open();
+    assert!(matches!(
+        settle(&mut input, true),
+        RecoveringAudioInputEvent::Reopened
+    ));
+    assert!(
+        !seen_allow_stereo_hfp.load(Ordering::Acquire),
+        "initial sink-only capture open must not initiate Stereo HFP"
+    );
+    // A subsequent recovery/replacement while the sink is still the sole consumer
+    // must keep Stereo HFP suppressed.
+    seen_allow_stereo_hfp.store(true, Ordering::Release);
+    input.request_recovery();
+    assert!(matches!(
+        settle(&mut input, true),
+        RecoveringAudioInputEvent::Reopened
+    ));
+    assert!(
+        !seen_allow_stereo_hfp.load(Ordering::Acquire),
+        "sink-only recovery replacement must also keep Stereo HFP suppressed"
+    );
+}

@@ -45,6 +45,10 @@ pub(crate) enum StreamError {
 pub struct AudioInput {
     // Tests can deliver PCM through channels without opening a native microphone.
     pub(super) _stream: Option<input_format::InputStream>,
+    #[cfg(target_os = "macos")]
+    pub(super) _stereo_hfp: Option<super::stereo_hfp::StereoHfpLease>,
+    #[cfg(target_os = "macos")]
+    pub(crate) stereo_hfp_busy_fallback_output: Option<(u32, bool)>,
     pub(super) chunks: Receiver<(Vec<f32>, CaptureInstant)>,
     pub sample_rate: u32,
     pub device_name: String,
@@ -108,6 +112,11 @@ pub enum VoicePath {
     /// because voice processing refused to start or because a remembered
     /// fallback or rate renegotiation skipped it).
     VoiceProcessingFallback,
+    /// Voice processing was intentionally bypassed while macOS 48 kHz Stereo
+    /// HFP is active on this Bluetooth headset (not a voice-processing failure,
+    /// so later non-Stereo-HFP opens on the same device still try it).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    StereoHfpBypass,
 }
 
 impl VoicePath {
@@ -165,6 +174,10 @@ impl AudioInput {
         (
             Self {
                 _stream: None,
+                #[cfg(target_os = "macos")]
+                _stereo_hfp: None,
+                #[cfg(target_os = "macos")]
+                stereo_hfp_busy_fallback_output: None,
                 chunks,
                 stream_errors,
                 sample_rate: 48_000,
@@ -223,6 +236,7 @@ impl AudioInput {
             voice_processing: false,
             voice_processing_fallback: false,
             allow_direct_airpods: false,
+            allow_stereo_hfp: false,
         })? {
             Opened::Input(input) => Ok(*input),
             Opened::Unchanged { .. } => unreachable!("nothing to keep"),
@@ -245,6 +259,7 @@ impl AudioInput {
             false,
             false,
             false,
+            false,
         )
     }
 
@@ -257,6 +272,7 @@ impl AudioInput {
     /// `voice_processing` opens it through Apple's voice processing instead
     /// (Labs › Voice isolation), falling back to the raw stream when the
     /// engine refuses.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_device(
         device: Device,
         device_name: String,
@@ -264,6 +280,7 @@ impl AudioInput {
         renegotiate_rate: bool,
         voice_processing: bool,
         voice_processing_fallback: bool,
+        allow_stereo_hfp: bool,
     ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         watch_input_devices();
@@ -274,7 +291,31 @@ impl AudioInput {
         // an initialized clock.
         overloads::start_clock();
         #[cfg(target_os = "macos")]
-        let voice_processed = if voice_processing && !voice_processing_fallback {
+        let (stereo_hfp, stereo_hfp_busy_fallback_output) = if allow_stereo_hfp
+            && transport == super::transport::Transport::Bluetooth
+        {
+            match super::stereo_hfp::prepare_for_bluetooth_input(uid.as_deref()) {
+                super::stereo_hfp::StereoHfpPrepareResult::Engaged(lease) => (Some(lease), None),
+                super::stereo_hfp::StereoHfpPrepareResult::BusyFallback {
+                    output_id,
+                    unified_device,
+                } => (None, Some((output_id, unified_device))),
+                super::stereo_hfp::StereoHfpPrepareResult::Unavailable => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = allow_stereo_hfp;
+        #[cfg(target_os = "macos")]
+        let skip_voice_processing_for_stereo_hfp = stereo_hfp.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let skip_voice_processing_for_stereo_hfp = false;
+        #[cfg(target_os = "macos")]
+        let voice_processed = if voice_processing
+            && !voice_processing_fallback
+            && !skip_voice_processing_for_stereo_hfp
+        {
             match uid.as_deref() {
                 Some(uid) => Some(input_format::start_voice_processing(uid, &device_name)),
                 None => {
@@ -286,6 +327,12 @@ impl AudioInput {
                 }
             }
         } else {
+            if voice_processing && skip_voice_processing_for_stereo_hfp {
+                tracing::info!(
+                    device = %device_name,
+                    "skipping voice processing while macOS 48 kHz Stereo HFP is active"
+                );
+            }
             None
         };
         #[cfg(not(target_os = "macos"))]
@@ -313,7 +360,9 @@ impl AudioInput {
             }
             None => (
                 open_raw()?,
-                if voice_processing {
+                if voice_processing && skip_voice_processing_for_stereo_hfp {
+                    VoicePath::StereoHfpBypass
+                } else if voice_processing {
                     VoicePath::VoiceProcessingFallback
                 } else {
                     VoicePath::Raw
@@ -323,6 +372,10 @@ impl AudioInput {
 
         Ok(Self {
             _stream: Some(started.stream),
+            #[cfg(target_os = "macos")]
+            _stereo_hfp: stereo_hfp,
+            #[cfg(target_os = "macos")]
+            stereo_hfp_busy_fallback_output,
             chunks: started.chunks,
             sample_rate: started.sample_rate,
             device_name,
@@ -377,6 +430,38 @@ impl AudioInput {
         self._stream
             .as_ref()
             .is_some_and(input_format::InputStream::has_hardware_pre_roll)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_stereo_hfp_busy_fallback(&self) -> bool {
+        self.stereo_hfp_busy_fallback_output.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn needs_stereo_hfp_upgrade(&self) -> bool {
+        self.stereo_hfp_busy_fallback_output.is_some()
+            || self
+                ._stereo_hfp
+                .as_ref()
+                .is_some_and(super::stereo_hfp::StereoHfpLease::is_degraded)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stereo_hfp_output_id(&self) -> Option<u32> {
+        self._stereo_hfp
+            .as_ref()
+            .map(super::stereo_hfp::StereoHfpLease::output_id)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_stereo_hfp_output_running(&self) -> bool {
+        if let Some(lease) = &self._stereo_hfp {
+            return lease.is_output_running();
+        }
+        if let Some((output_id, unified_device)) = self.stereo_hfp_busy_fallback_output {
+            return super::stereo_hfp::is_output_device_running(output_id, unified_device);
+        }
+        false
     }
 
     pub fn feed_hex_microphone(&self, on: bool) {
@@ -477,6 +562,10 @@ impl Drop for AudioInput {
         // burst is written here instead of beside the next open's lines.
         self._stream = None;
         overloads::flush();
+        #[cfg(target_os = "macos")]
+        {
+            self._stereo_hfp = None;
+        }
     }
 }
 

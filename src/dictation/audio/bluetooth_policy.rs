@@ -1,17 +1,20 @@
 //! Bluetooth microphone lifecycle and media-aware teardown for macOS dictation.
 //!
-//! Opening a Bluetooth input on macOS switches the headset out of stereo A2DP
-//! into bidirectional hands-free call audio: `bluetoothd` claims paired AirPods
-//! L2CAP / DoAP / AACP channels exclusively in user space
-//! (`IOBluetoothDevice.openL2CAPChannelSync` is refused on system-owned PSMs,
-//! and CoreAudio exposes no macOS equivalent of iOS 26's
-//! `bluetoothHighQualityRecording`). By default startup leaves a Bluetooth
-//! input closed, paused or active media closes it at `0 s` before resuming, and
-//! a quiet room holds a `20 s` burst window. With **Labs › Keep Bluetooth
-//! microphone warm** (`labs.keep_bluetooth_mic_warm`) on, Hex keeps the
-//! Bluetooth input open across dictations so every utterance starts in `<100 ms`
-//! without profile switching or spatial recentering, at the cost of keeping
-//! headset audio quality active while open.
+//! Opening a Bluetooth input on macOS normally switches the headset out of
+//! stereo A2DP into bidirectional hands-free call audio (`bluetoothd` claims
+//! paired AirPods L2CAP / DoAP / AACP channels exclusively in user space). On
+//! macOS 26+ with AirPods Pro 2+ or AirPods 4, Hex upgrades supported headsets
+//! into 48 kHz Stereo HFP via `BTAudioHALPlugin`'s `btfo` property before
+//! opening the capture stream whenever output audio is idle, and restores
+//! A2DP volume and L/R balance across transitions (`crate::audio::stereo_hfp`).
+//! By default startup leaves a Bluetooth input closed, paused or active media
+//! closes it at `0 s` before resuming, and a quiet room holds a `20 s` burst
+//! window. With **Labs › Keep Bluetooth microphone warm**
+//! (`labs.keep_bluetooth_mic_warm`) on, Hex keeps the Bluetooth input open
+//! across dictations (deferring idle startup while Stereo HFP output audio is
+//! playing so `btfo = 1` lands in 48 kHz rather than 24 kHz) so every
+//! utterance starts in `<100 ms` without profile switching or spatial
+//! recentering.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -27,21 +30,52 @@ use crate::feedback;
 /// Quiet post-dictation burst window for a Bluetooth microphone.
 pub(super) const BLUETOOTH_BURST_WINDOW: Duration = Duration::from_secs(20);
 const OUTPUT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const BUSY_UPGRADE_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const BUSY_UPGRADE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct BluetoothPolicy {
     deadline: Option<Instant>,
     last_output_check: Option<Instant>,
+    waiting_for_idle_output: bool,
+    degraded_recovery_used: bool,
+    next_busy_upgrade_at: Option<Instant>,
+    busy_upgrade_backoff: Option<Duration>,
     #[cfg(test)]
     keep_warm: Option<bool>,
     #[cfg(test)]
     probe: Option<Arc<dyn Fn() -> Option<bool> + Send + Sync>>,
+    #[cfg(test)]
+    stereo_hfp_busy_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl BluetoothPolicy {
     pub(super) fn clear(&mut self) {
         self.deadline = None;
         self.last_output_check = None;
+        self.waiting_for_idle_output = false;
+    }
+
+    pub(super) fn reset_degraded_recovery(&mut self) {
+        self.degraded_recovery_used = false;
+        self.next_busy_upgrade_at = None;
+        self.busy_upgrade_backoff = None;
+    }
+
+    pub(super) fn waiting_for_idle_output(&self) -> bool {
+        self.waiting_for_idle_output
+    }
+
+    fn stereo_hfp_output_busy(
+        &self,
+        device_override: Option<&str>,
+        selected_device: Option<&str>,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = &self.stereo_hfp_busy_probe {
+            return probe();
+        }
+        crate::audio::stereo_hfp::is_output_busy_for_idle_upgrade(device_override, selected_device)
     }
 
     pub(super) fn keeps_warm(&self) -> bool {
@@ -100,6 +134,14 @@ impl BluetoothPolicy {
     ) {
         self.probe = Some(Arc::new(probe));
     }
+
+    #[cfg(test)]
+    pub(super) fn set_stereo_hfp_busy_probe_for_test(
+        &mut self,
+        probe: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.stereo_hfp_busy_probe = Some(Arc::new(probe));
+    }
 }
 
 pub(super) fn open_initial_input(
@@ -109,12 +151,17 @@ pub(super) fn open_initial_input(
     release_while_idle: bool,
     bluetooth_lookup: impl FnOnce(Option<&str>, Option<&str>) -> Option<String>,
 ) -> (RecoveringAudioInput, Option<String>) {
+    let keep_warm = crate::labs::keep_bluetooth_mic_warm()
+        && !crate::audio::stereo_hfp::is_output_busy_for_idle_upgrade(
+            device_override,
+            selected_device,
+        );
     open_initial_input_with(
         device_override,
         selection_revision,
         selected_device,
         release_while_idle,
-        crate::labs::keep_bluetooth_mic_warm(),
+        keep_warm,
         bluetooth_lookup,
     )
 }
@@ -152,7 +199,44 @@ impl super::Owner {
         self.is_bluetooth() && !self.bluetooth_policy.keeps_warm()
     }
 
+    pub(super) fn try_defer_busy_bluetooth_selection(
+        &mut self,
+        revision: u64,
+        device: Option<&str>,
+    ) -> bool {
+        if self.input.device_override().is_some()
+            || !self.bluetooth_policy.keeps_warm()
+            || !self.input_idle()
+            || self.release_while_idle
+            || !self
+                .bluetooth_policy
+                .stereo_hfp_output_busy(self.input.device_override(), device)
+        {
+            return false;
+        }
+        self.bluetooth_policy.reset_degraded_recovery();
+        self.close_input();
+        self.input.defer_bluetooth_selection(revision, device);
+        self.bluetooth_policy.waiting_for_idle_output = true;
+        self.note_open();
+        true
+    }
+
+    pub(super) fn request_idle_bluetooth_open(&mut self) {
+        if self.capture_idle()
+            && self
+                .bluetooth_policy
+                .stereo_hfp_output_busy(self.input.device_override(), self.input.selected_device())
+        {
+            self.bluetooth_policy.waiting_for_idle_output = true;
+        } else {
+            self.bluetooth_policy.waiting_for_idle_output = false;
+            self.input.request_open();
+        }
+    }
+
     pub(super) fn after_selecting_microphone(&mut self, was_bluetooth: bool, device: Option<&str>) {
+        self.bluetooth_policy.reset_degraded_recovery();
         if was_bluetooth && !self.release_while_idle && self.input_idle() && !self.input.is_active()
         {
             if !self.bluetooth_policy.keeps_warm()
@@ -163,6 +247,8 @@ impl super::Owner {
                     .device_name
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = name;
+            } else if self.bluetooth_policy.keeps_warm() && self.is_bluetooth() {
+                self.request_idle_bluetooth_open();
             } else {
                 self.input.request_open();
             }
@@ -248,6 +334,7 @@ impl super::Owner {
             || self.away
             || window.is_zero()
             || self.bluetooth_policy.other_output_running(now);
+        let stereo_hfp_output = self.input.stereo_hfp_output_id();
         if !self.capture_sink_open() {
             if close_now {
                 self.linger.clear();
@@ -259,16 +346,36 @@ impl super::Owner {
                 self.bluetooth_policy.arm(now, window);
             }
         }
-        match (environment, announced) {
+        let finish_env = move || match (environment, announced) {
             (Some(session), true) => session.end_then(feedback::deferred_stop()),
             (None, true) => feedback::deferred_stop()(),
             (Some(session), false) => drop(session),
             (None, false) => {}
+        };
+        if paused_media && let Some(output_id) = stereo_hfp_output {
+            // Sequence media resume asynchronously after this headset's btfo=0
+            // finishes (with a bounded fallback) so Owner returns the clip immediately.
+            crate::audio::stereo_hfp::after_release_for_then(
+                output_id,
+                Duration::from_secs(1),
+                Box::new(finish_env),
+            );
+        } else {
+            finish_env();
         }
     }
 
     pub(super) fn reconcile_input_at(&mut self, now: Instant) {
+        // Derive Stereo HFP suppression from the active dictation slot so
+        // Screenshots-only capture sinks (even with an unacknowledged shortcut
+        // event) never upgrade Bluetooth across stalls or after dictation ends.
+        self.input.set_stereo_hfp_suppressed(
+            self.capture_sink_open() && matches!(self.slot, super::CaptureSlot::Idle),
+        );
         let keep_bluetooth_warm = self.bluetooth_policy.keeps_warm();
+        if !keep_bluetooth_warm || self.away {
+            self.bluetooth_policy.reset_degraded_recovery();
+        }
         self.input
             .request_voice_isolation(crate::labs::voice_isolation(), self.input_idle());
         if self.capture_sink_open() || (!self.closes_for_bluetooth() && !self.release_while_idle) {
@@ -278,10 +385,65 @@ impl super::Owner {
             self.bluetooth_policy.clear();
             if !self.input.is_active() {
                 if self.is_bluetooth() && keep_bluetooth_warm && !self.capture_sink_open() {
-                    self.input.request_open();
+                    self.request_idle_bluetooth_open();
                 } else {
                     self.input.request_recovery();
                     self.state.recovering.store(true, Ordering::Release);
+                }
+            } else if self.input.is_open()
+                && self.is_bluetooth()
+                && keep_bluetooth_warm
+                && !self.capture_sink_open()
+                && self.capture_idle()
+            {
+                if !self.input.needs_stereo_hfp_upgrade() {
+                    self.bluetooth_policy.next_busy_upgrade_at = None;
+                    self.bluetooth_policy.busy_upgrade_backoff = None;
+                } else {
+                    let is_busy_fallback = self.input.is_stereo_hfp_busy_fallback();
+                    let retry_allowed = if is_busy_fallback {
+                        self.bluetooth_policy
+                            .next_busy_upgrade_at
+                            .is_none_or(|at| now >= at)
+                    } else {
+                        !self.bluetooth_policy.degraded_recovery_used
+                    };
+                    if retry_allowed {
+                        // Scope playback check to the paired Bluetooth output
+                        // device so audio playing on speakers/HDMI does not
+                        // block recovery on idle AirPods.
+                        let output_busy = {
+                            #[cfg(test)]
+                            if let Some(probe) = &self.bluetooth_policy.stereo_hfp_busy_probe {
+                                probe()
+                            } else {
+                                self.input.is_stereo_hfp_output_running()
+                            }
+                            #[cfg(not(test))]
+                            {
+                                self.input.is_stereo_hfp_output_running()
+                            }
+                        };
+                        if !output_busy {
+                            if is_busy_fallback {
+                                let backoff = self
+                                    .bluetooth_policy
+                                    .busy_upgrade_backoff
+                                    .map_or(BUSY_UPGRADE_BACKOFF_INITIAL, |d| {
+                                        d.saturating_mul(2).min(BUSY_UPGRADE_BACKOFF_MAX)
+                                    });
+                                self.bluetooth_policy.busy_upgrade_backoff = Some(backoff);
+                                self.bluetooth_policy.next_busy_upgrade_at = Some(now + backoff);
+                            } else {
+                                self.bluetooth_policy.degraded_recovery_used = true;
+                            }
+                            tracing::info!(
+                                "reopening idle warm Bluetooth microphone to upgrade Stereo HFP to 48 kHz"
+                            );
+                            self.close_input();
+                            self.input.request_open();
+                        }
+                    }
                 }
             }
             self.note_open();

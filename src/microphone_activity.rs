@@ -23,10 +23,10 @@ use objc2_core_audio::{
     AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector,
     kAudioDevicePropertyDeviceUID, kAudioDevicePropertyStreamConfiguration,
     kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyElementMain,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
-    kAudioProcessPropertyBundleID, kAudioProcessPropertyDevices,
-    kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput,
-    kAudioProcessPropertyPID,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioProcessPropertyBundleID,
+    kAudioProcessPropertyDevices, kAudioProcessPropertyIsRunningInput,
+    kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
@@ -283,6 +283,61 @@ pub(crate) fn any_other_process_running_output() -> Option<bool> {
         }
         if property_value::<u32>(process_object, kAudioProcessPropertyIsRunningOutput)
             .is_ok_and(|running| running != 0)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "macos")]
+/// Whether any Core Audio process other than Hex reports active output on
+/// `device_id` right now. `None` when Core Audio's process list cannot be read.
+pub(crate) fn any_other_process_running_output_on(device_id: u32) -> Option<bool> {
+    let own_pid = std::process::id() as i32;
+    let process_objects = property_vec::<AudioObjectID>(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyProcessObjectList,
+    )
+    .ok()?;
+    for process_object in process_objects {
+        if property_value::<i32>(process_object, kAudioProcessPropertyPID).ok() == Some(own_pid) {
+            continue;
+        }
+        if property_value::<u32>(process_object, kAudioProcessPropertyIsRunningOutput)
+            .is_ok_and(|running| running != 0)
+            && property_vec_in::<AudioObjectID>(
+                process_object,
+                kAudioProcessPropertyDevices,
+                kAudioObjectPropertyScopeOutput,
+            )
+            .is_ok_and(|devices| devices.contains(&device_id))
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "macos")]
+/// Whether any Core Audio process reports active input on `device_id` right
+/// now (including Hex or other apps). Used on unified input/output Bluetooth
+/// devices so playback on `device_id` is not mistaken for active input IO.
+pub(crate) fn any_process_running_input_on(device_id: u32) -> Option<bool> {
+    let process_objects = property_vec::<AudioObjectID>(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyProcessObjectList,
+    )
+    .ok()?;
+    for process_object in process_objects {
+        if property_value::<u32>(process_object, kAudioProcessPropertyIsRunningInput)
+            .is_ok_and(|running| running != 0)
+            && property_vec_in::<AudioObjectID>(
+                process_object,
+                kAudioProcessPropertyDevices,
+                kAudioObjectPropertyScopeInput,
+            )
+            .is_ok_and(|devices| devices.contains(&device_id))
         {
             return Some(true);
         }

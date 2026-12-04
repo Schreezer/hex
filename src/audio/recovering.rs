@@ -199,6 +199,11 @@ pub struct RecoveringAudioInput {
     /// idle closes so Bluetooth auto-release stays active while closed.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     last_transport: Option<super::transport::Transport>,
+    /// True while a non-dictation capture sink (e.g. Screenshots) is the sole
+    /// consumer so neither the initial open nor subsequent stall/route
+    /// replacements initiate a macOS Stereo HFP `btfo=1` upgrade.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    stereo_hfp_suppressed: bool,
     active_revision: u64,
     recovery: MicrophoneRecovery,
     replacement: Option<PendingReplacement>,
@@ -246,6 +251,7 @@ impl RecoveringAudioInput {
             voice_processing: input.voice_isolation.enabled(),
             voice_processing_fallback: false,
             allow_direct_airpods: true,
+            allow_stereo_hfp: crate::labs::keep_bluetooth_mic_warm(),
         })
         .and_then(|opened| match opened {
             Opened::Input(input) => Ok(*input),
@@ -285,6 +291,7 @@ impl RecoveringAudioInput {
             voice_isolation: VoiceIsolation::from_enabled(crate::labs::voice_isolation()),
             resolved_device: None,
             last_transport: None,
+            stereo_hfp_suppressed: false,
             active_revision: selection_revision,
             recovery: MicrophoneRecovery::default(),
             replacement: None,
@@ -318,6 +325,70 @@ impl RecoveringAudioInput {
             .as_ref()
             .map_or(self.last_transport, |input| Some(input.transport));
         current == Some(super::transport::Transport::Bluetooth)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn device_override(&self) -> Option<&str> {
+        self.device_override.as_deref()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn selected_device(&self) -> Option<&str> {
+        self.selected_device.as_deref()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_stereo_hfp_busy_fallback(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(AudioInput::is_stereo_hfp_busy_fallback)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn needs_stereo_hfp_upgrade(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(AudioInput::needs_stereo_hfp_upgrade)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stereo_hfp_output_id(&self) -> Option<u32> {
+        self.input
+            .as_ref()
+            .and_then(AudioInput::stereo_hfp_output_id)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_stereo_hfp_output_running(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(AudioInput::is_stereo_hfp_output_running)
+    }
+
+    /// Updates the saved microphone selection while keeping the stream closed
+    /// and marked Bluetooth (used when deferring a warm AirPods switch while
+    /// playback is active so `btfo=1` avoids 24 kHz fallback).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_bluetooth_selection(
+        &mut self,
+        revision: u64,
+        selected_device: Option<&str>,
+    ) {
+        if self.device_override.is_some() || revision == self.active_revision {
+            return;
+        }
+        self.close();
+        self.selected_device = selected_device.map(str::to_owned);
+        self.active_revision = revision;
+        self.voice_isolation.reset_fallback();
+        self.last_transport = Some(super::transport::Transport::Bluetooth);
+    }
+
+    /// Suppresses macOS Stereo HFP `btfo=1` upgrades across opens and
+    /// replacements while a non-dictation capture sink is the sole consumer.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_stereo_hfp_suppressed(&mut self, suppressed: bool) {
+        self.stereo_hfp_suppressed = suppressed;
     }
 
     #[cfg(test)]
@@ -414,7 +485,9 @@ impl RecoveringAudioInput {
 
     /// Whether `input` already runs on the path Hex wants now.
     fn open_input_matches(&self, input: &AudioInput) -> bool {
-        input.voice_path == self.voice_isolation.wanted_path()
+        let wanted = self.voice_isolation.wanted_path();
+        input.voice_path == wanted
+            || (self.voice_isolation.enabled() && input.voice_path == VoicePath::StereoHfpBypass)
     }
 
     /// A finished dictation was digital silence (#1122): reopen the stream and
@@ -758,6 +831,8 @@ impl RecoveringAudioInput {
         // opens; voice processing builds its own engine and cannot, so that
         // one open stays raw and the next idle pass restores it.
         let voice_isolation_skipped = self.voice_isolation.enabled() && renegotiate_rate;
+        let allow_stereo_hfp =
+            !self.stereo_hfp_suppressed && crate::labs::keep_bluetooth_mic_warm();
         let request = OpenRequest {
             device_override: self.device_override.clone(),
             selected_device: self.selected_device.clone(),
@@ -769,6 +844,7 @@ impl RecoveringAudioInput {
             voice_processing: self.voice_isolation.enabled(),
             voice_processing_fallback: self.voice_isolation.is_fallback() || renegotiate_rate,
             allow_direct_airpods: true,
+            allow_stereo_hfp,
         };
         self.route_generation = (self.route_generation_source)();
         let opener = self.opener.clone();

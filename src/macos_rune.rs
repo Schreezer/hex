@@ -596,6 +596,9 @@ pub fn run(shutdown: &'static AtomicBool, listener: ListenerConfig, hidden: bool
         // that was in flight has already stopped accepting new work
         // (`process_exit::quitting`), and the deadline gives it time to
         // finalise.
+        // Mark Stereo HFP quitting before tearing down the audio owner so
+        // ordinary lease drops during quit skip fading playback to zero.
+        crate::audio::stereo_hfp::begin_shutdown();
         if let Some(updater) = UPDATER.get() {
             updater.stop();
             updater.install_on_quit();
@@ -613,6 +616,7 @@ pub fn run(shutdown: &'static AtomicBool, listener: ListenerConfig, hidden: bool
             }
         }
         crate::audio::recording_environment::wait_until_restored(Duration::from_secs(2));
+        crate::audio::stereo_hfp::shutdown_synchronously();
         if let Err(error) = drained_event_log.flush_within(Duration::from_millis(500)) {
             tracing::warn!(%error, "could not flush the event log before quitting");
         }

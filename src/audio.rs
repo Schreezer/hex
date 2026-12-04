@@ -35,6 +35,8 @@ mod recovery;
 mod routes;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) mod silent_stream;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod stereo_hfp;
 mod stream;
 pub(crate) mod system_idle;
 mod transport;

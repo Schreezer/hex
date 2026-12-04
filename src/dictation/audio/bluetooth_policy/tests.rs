@@ -520,3 +520,190 @@ fn keep_bluetooth_mic_warm_lab_keeps_stream_warm_across_media_and_idle_hours() {
     assert!(!owner.input.is_open());
     assert!(!audio.is_open());
 }
+
+#[test]
+fn warm_stereo_hfp_defers_idle_open_while_output_plays_then_opens_on_pause_or_hotkey() {
+    let busy = Arc::new(AtomicBool::new(true));
+    let busy_probe = busy.clone();
+    let (mut owner, audio) = owner_with_transport(
+        Transport::Bluetooth,
+        false,
+        RecordingEnvironmentController::for_test(),
+    );
+    owner.bluetooth_policy.set_keep_warm_for_test(Some(true));
+    owner
+        .bluetooth_policy
+        .set_stereo_hfp_busy_probe_for_test(move || busy_probe.load(Ordering::Acquire));
+
+    let t0 = Instant::now();
+    owner.reconcile_input_at(t0);
+    assert!(
+        !owner.input.is_active(),
+        "idle warm open defers while Stereo HFP output is playing so btfo=1 avoids 24 kHz fallback"
+    );
+    assert!(owner.bluetooth_policy.waiting_for_idle_output());
+    assert!(!audio.is_open());
+
+    // Once playback pauses, the next reconcile opens cleanly in 48 kHz High Stereo.
+    busy.store(false, Ordering::Release);
+    owner.reconcile_input_at(t0 + Duration::from_millis(200));
+    assert!(owner.input.is_opening());
+    assert!(!owner.bluetooth_policy.waiting_for_idle_output());
+
+    // Even while output is still playing, an explicit hotkey press never blocks.
+    let (mut owner, _audio) = owner_with_transport(
+        Transport::Bluetooth,
+        false,
+        RecordingEnvironmentController::for_test(),
+    );
+    owner.bluetooth_policy.set_keep_warm_for_test(Some(true));
+    owner
+        .bluetooth_policy
+        .set_stereo_hfp_busy_probe_for_test(|| true);
+    owner.reconcile_input_at(t0);
+    assert!(!owner.input.is_active());
+    assert!(control(&mut owner, |reply| Command::Start {
+        at: capture_time(),
+        kind: CaptureKind::Hotkey,
+        reply,
+    }));
+    assert!(matches!(owner.slot, CaptureSlot::Pending(_)));
+    assert!(owner.input.is_opening());
+
+    // Selection and SetReleaseWhileIdle(false) also honor busy-output deferral.
+    let mut input = RecoveringAudioInput::closed(None, 0, Some("AirPods Pro"));
+    input.set_transport_for_test(Transport::Bluetooth);
+    let (mut owner, _audio) = Owner::new(
+        input,
+        "AirPods Pro".into(),
+        RecordingEnvironmentController::for_test(),
+        PendingInputEvents::default(),
+        true,
+        None,
+    );
+    owner.bluetooth_policy.set_keep_warm_for_test(Some(true));
+    owner
+        .bluetooth_policy
+        .set_stereo_hfp_busy_probe_for_test(|| true);
+    assert!(owner.handle(Command::SetReleaseWhileIdle(false)));
+    assert!(
+        !owner.input.is_active(),
+        "turning release_while_idle off must defer while Stereo HFP output is busy"
+    );
+    assert!(owner.bluetooth_policy.waiting_for_idle_output());
+    assert!(owner.handle(Command::SelectMicrophone {
+        revision: 1,
+        device: Some("AirPods Pro".into()),
+    }));
+    assert!(
+        !owner.input.is_active(),
+        "microphone selection must defer while Stereo HFP output is busy"
+    );
+    assert!(owner.bluetooth_policy.waiting_for_idle_output());
+
+    // Selecting busy AirPods while the built-in mic is already warm closes the
+    // built-in stream and defers opening until AirPods playback pauses.
+    let mut input = RecoveringAudioInput::with_stream_opener_for_test(None, || {
+        let (mut stream, samples) = AudioInput::channel_for_test();
+        std::mem::forget(samples);
+        stream.device_name = "MacBook Pro Microphone".into();
+        stream.transport = Transport::BuiltIn;
+        Ok(Opened::Input(Box::new(stream)))
+    });
+    input.request_open();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !input.is_open() && Instant::now() < deadline {
+        let _ = input.recv_timeout(Duration::from_millis(5), true);
+    }
+    assert!(input.is_open());
+    let (mut owner, audio) = Owner::new(
+        input,
+        "MacBook Pro Microphone".into(),
+        RecordingEnvironmentController::for_test(),
+        PendingInputEvents::default(),
+        false,
+        None,
+    );
+    owner.bluetooth_policy.set_keep_warm_for_test(Some(true));
+    owner
+        .bluetooth_policy
+        .set_stereo_hfp_busy_probe_for_test(|| true);
+    assert!(owner.input.is_open());
+    assert!(owner.handle(Command::SelectMicrophone {
+        revision: 2,
+        device: Some("AirPods Pro".into()),
+    }));
+    assert!(
+        !owner.input.is_active(),
+        "switching from warm built-in mic to busy AirPods must defer instead of replacing immediately"
+    );
+    assert!(owner.bluetooth_policy.waiting_for_idle_output());
+    assert!(audio.is_bluetooth());
+
+    // A hotkey press during playback opens a busy-fallback stream with no
+    // Stereo HFP lease; once playback on the paired AirPods output stops
+    // (even if another device like speakers is playing), idle reconcile retries
+    // with bounded backoff if playback races back in.
+    let airpods_playing = Arc::new(AtomicBool::new(true));
+    let airpods_probe = airpods_playing.clone();
+    let mut input = RecoveringAudioInput::with_stream_opener_for_test(None, || {
+        let (mut stream, samples) = AudioInput::channel_for_test();
+        std::mem::forget(samples);
+        stream.device_name = "AirPods Pro".into();
+        stream.transport = Transport::Bluetooth;
+        stream.stereo_hfp_busy_fallback_output = Some((100, false));
+        Ok(Opened::Input(Box::new(stream)))
+    });
+    input.request_open();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !input.is_open() && Instant::now() < deadline {
+        let _ = input.recv_timeout(Duration::from_millis(5), true);
+    }
+    assert!(input.is_open());
+    let (mut owner, _audio) = Owner::new(
+        input,
+        "AirPods Pro".into(),
+        RecordingEnvironmentController::for_test(),
+        PendingInputEvents::default(),
+        false,
+        None,
+    );
+    owner.bluetooth_policy.set_keep_warm_for_test(Some(true));
+    // Another device (speakers/HDMI) is playing, which must NOT block AirPods recovery.
+    owner
+        .bluetooth_policy
+        .set_output_probe_for_test(|| Some(true));
+    owner
+        .bluetooth_policy
+        .set_stereo_hfp_busy_probe_for_test(move || airpods_probe.load(Ordering::Acquire));
+
+    owner.reconcile_input_at(t0);
+    assert!(
+        owner.input.is_open(),
+        "busy-fallback stream stays open while AirPods playback is still active"
+    );
+
+    airpods_playing.store(false, Ordering::Release);
+    owner.reconcile_input_at(t0 + Duration::from_secs(1));
+    assert!(
+        owner.input.is_opening(),
+        "once AirPods playback stops, idle reconcile retries even if another output device is playing"
+    );
+    // Simulate the replacement also landing in BusyFallback because playback
+    // briefly raced back in; after bounded backoff elapses, another retry runs.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !owner.input.is_open() && Instant::now() < deadline {
+        let _ = owner.input.recv_timeout(Duration::from_millis(5), true);
+    }
+    assert!(owner.input.is_open());
+    owner.reconcile_input_at(t0 + Duration::from_secs(2));
+    assert!(
+        owner.input.is_open(),
+        "busy-fallback retry respects bounded backoff before cycling again"
+    );
+    owner.reconcile_input_at(t0 + Duration::from_secs(4));
+    assert!(
+        owner.input.is_opening(),
+        "after backoff elapses, transient busy-fallback gets another upgrade retry"
+    );
+}
