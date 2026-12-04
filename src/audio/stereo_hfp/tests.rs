@@ -628,6 +628,17 @@ fn ignored_btfo_zero_restores_pre_fade_sco_volume_and_retains_ownership_for_quit
     });
 
     engine.release_lease_sync(OUTPUT_A, "ignored btfo=0");
+    // Wait for all immediate pending-release retries to finish while btfo=0
+    // remains ignored so the assertion doesn't race an in-progress retry fade.
+    let settle_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while engine.in_flight_count() > 0 && std::time::Instant::now() < settle_deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        engine.in_flight_count(),
+        0,
+        "pending release retries should settle once retry budget is exhausted"
+    );
     hw.with_headset(OUTPUT_A, |h| {
         assert_eq!(h.profile, BluetoothAudioProfile::Sco.raw());
         assert!(
