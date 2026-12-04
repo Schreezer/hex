@@ -120,6 +120,19 @@ impl BluetoothAudioHardware for MultiHeadsetHardware {
         false
     }
 
+    fn is_input_running(&self, input_id: u32, unified_device: bool) -> bool {
+        let map = self.headsets.lock().unwrap();
+        if unified_device {
+            return map.get(&input_id).is_some_and(|h| h.input_running);
+        }
+        if let Some(&out_id) = self.input_to_output.get(&input_id)
+            && let Some(h) = map.get(&out_id)
+        {
+            return h.input_running;
+        }
+        false
+    }
+
     fn nominal_sample_rate(&self, device_id: u32) -> f64 {
         self.headsets
             .lock()
@@ -300,6 +313,7 @@ fn fast_timing() -> HighStereoTimingConfig {
         sco_wait_timeout: Duration::from_millis(30),
         post_sco_settle: Duration::ZERO,
         deferred_release_retry_interval: Duration::from_millis(25),
+        unified_input_poll_interval: Duration::from_millis(15),
     }
 }
 
@@ -523,6 +537,67 @@ fn fade_out_on_release_restores_saved_a2dp_volume_if_zero_survives_profile_switc
             "saved A2DP volume 0.7 must be restored if fade-to-zero survived handoff, got L={} R={}",
             h.left_volume,
             h.right_volume
+        );
+    });
+
+    // Asymmetric L/R balance round trip: fade-to-zero surviving SCO -> A2DP
+    // restores the original channel pair instead of flattening both channels.
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.left_volume = 0.30;
+        h.right_volume = 0.80;
+        h.virtual_volume = 0.55;
+    });
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+    assert!(matches!(
+        engine.engage_sync(OUTPUT_A, INPUT_A),
+        HighStereoEngageOutcome::Engaged { .. }
+    ));
+    thread::sleep(Duration::from_millis(35));
+    hw.with_headset(OUTPUT_A, |h| h.output_running = true);
+    engine.release_lease_sync(OUTPUT_A, "asymmetric playing release");
+    thread::sleep(Duration::from_millis(30));
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(h.profile, BluetoothAudioProfile::A2dp.raw());
+        assert!(
+            (h.left_volume - 0.30).abs() < 0.02 && (h.right_volume - 0.80).abs() < 0.02,
+            "asymmetric A2DP balance (0.30, 0.80) must survive fade recovery, got L={} R={}",
+            h.left_volume,
+            h.right_volume
+        );
+    });
+
+    // Unified device: another app holding input past MAX_PENDING_RELEASE_RETRIES
+    // while playback continues still releases once input stops via low-frequency poll.
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, OUTPUT_A, 0.6)]);
+    let engine = build_engine(hw.clone(), TestSuppression::none());
+    assert!(matches!(
+        engine.engage_sync(OUTPUT_A, OUTPUT_A),
+        HighStereoEngageOutcome::Engaged { .. }
+    ));
+    hw.with_headset(OUTPUT_A, |h| {
+        h.output_running = true;
+        h.input_running = true;
+    });
+    engine.release_lease_sync(OUTPUT_A, "unified busy input");
+    // Hold input longer than 4 retry intervals without any HAL notification.
+    thread::sleep(Duration::from_millis(80));
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(h.profile, BluetoothAudioProfile::Sco.raw());
+        h.input_running = false;
+    });
+    // Playback stays true (no IsRunningSomewhere transition), yet poll releases it.
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while hw.with_headset(OUTPUT_A, |h| h.profile) != BluetoothAudioProfile::A2dp.raw()
+        && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    hw.with_headset(OUTPUT_A, |h| {
+        assert_eq!(
+            h.profile,
+            BluetoothAudioProfile::A2dp.raw(),
+            "unified headset must release back to A2DP once input stops even while playback continues"
         );
     });
 }

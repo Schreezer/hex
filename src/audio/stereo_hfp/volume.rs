@@ -262,6 +262,7 @@ enum ScheduledAction {
     SyncA2dp {
         output_id: u32,
         target_volume: f32,
+        target_channels: Option<(f32, f32)>,
         only_if_faded_zero: bool,
         expected_gen: u64,
         started_at: Instant,
@@ -588,6 +589,7 @@ impl VolumeWorker {
                 ScheduledAction::SyncA2dp {
                     output_id,
                     target_volume,
+                    target_channels,
                     only_if_faded_zero,
                     expected_gen,
                     started_at,
@@ -595,6 +597,7 @@ impl VolumeWorker {
                     self.step_a2dp_volume_sync(
                         output_id,
                         target_volume,
+                        target_channels,
                         only_if_faded_zero,
                         expected_gen,
                         started_at,
@@ -1016,16 +1019,30 @@ impl VolumeWorker {
                 dev.is_faded_out = false;
                 dev.sync_volume_to_a2dp = false;
                 plan.pre_fade_sco_volume
+                    .map(|level| (level, dev.saved_a2dp_channels))
             }
             _ => None,
         };
-        if let Some(level) = should_restore
+        if let Some((level, channels)) = should_restore
             && self.hardware.is_alive(output_id)
-            && self.write_volume_guarded(output_id, level, BluetoothAudioProfile::Sco.raw())
-            && let Some(dev) = self.devices.get_mut(&output_id)
-            && dev.generation == plan.generation
         {
-            dev.settled_sco_level = Some(level);
+            let wrote = match channels {
+                Some((left, right)) => self.write_channels_guarded(
+                    output_id,
+                    left,
+                    right,
+                    BluetoothAudioProfile::Sco.raw(),
+                ),
+                None => {
+                    self.write_volume_guarded(output_id, level, BluetoothAudioProfile::Sco.raw())
+                }
+            };
+            if wrote
+                && let Some(dev) = self.devices.get_mut(&output_id)
+                && dev.generation == plan.generation
+            {
+                dev.settled_sco_level = Some(level);
+            }
         }
     }
 
@@ -1042,15 +1059,18 @@ impl VolumeWorker {
                 && dev.sync_volume_to_a2dp
                 && plan.is_alive
             {
-                (Some((vol, false)), target_a2dp)
+                (Some((vol, None, false)), target_a2dp)
             } else if let Some(faded_from) = plan.pre_fade_sco_volume
                 && plan.is_alive
             {
                 // If our fade-to-zero survived the SCO->A2DP handoff, restore
-                // the saved A2DP level once A2DP returns so playback isn't left
-                // silently balanced at 0.0.
+                // the saved A2DP level (including any intentional L/R balance)
+                // once A2DP returns so playback isn't left silent or flattened.
                 let restore_target = target_a2dp.unwrap_or(faded_from);
-                (Some((restore_target, true)), Some(restore_target))
+                (
+                    Some((restore_target, dev.saved_a2dp_channels, true)),
+                    Some(restore_target),
+                )
             } else {
                 dev.settled_sco_level = None;
                 dev.is_faded_out = false;
@@ -1058,10 +1078,11 @@ impl VolumeWorker {
             }
         };
 
-        if let Some((target_volume, only_if_faded_zero)) = sync_spec {
+        if let Some((target_volume, target_channels, only_if_faded_zero)) = sync_spec {
             self.step_a2dp_volume_sync(
                 output_id,
                 target_volume,
+                target_channels,
                 only_if_faded_zero,
                 plan.generation,
                 Instant::now(),
@@ -1080,6 +1101,7 @@ impl VolumeWorker {
         &mut self,
         output_id: u32,
         target_volume: f32,
+        target_channels: Option<(f32, f32)>,
         only_if_faded_zero: bool,
         expected_gen: u64,
         started_at: Instant,
@@ -1101,11 +1123,23 @@ impl VolumeWorker {
                 true
             };
             if should_write {
-                let _ = self.write_volume_guarded(
-                    output_id,
-                    target_volume,
-                    BluetoothAudioProfile::A2dp.raw(),
-                );
+                match target_channels {
+                    Some((left, right)) => {
+                        let _ = self.write_channels_guarded(
+                            output_id,
+                            left,
+                            right,
+                            BluetoothAudioProfile::A2dp.raw(),
+                        );
+                    }
+                    None => {
+                        let _ = self.write_volume_guarded(
+                            output_id,
+                            target_volume,
+                            BluetoothAudioProfile::A2dp.raw(),
+                        );
+                    }
+                }
             }
             if let Some(dev) = self.devices.get_mut(&output_id)
                 && dev.generation == expected_gen
@@ -1136,6 +1170,7 @@ impl VolumeWorker {
             action: ScheduledAction::SyncA2dp {
                 output_id,
                 target_volume,
+                target_channels,
                 only_if_faded_zero,
                 expected_gen,
                 started_at,

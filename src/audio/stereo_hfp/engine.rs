@@ -40,6 +40,9 @@ pub(crate) struct HighStereoTimingConfig {
     pub(crate) sco_wait_timeout: Duration,
     pub(crate) post_sco_settle: Duration,
     pub(crate) deferred_release_retry_interval: Duration,
+    /// Low-frequency input-only poll interval for unified input/output devices
+    /// while another app holds the mic and playback keeps `IsRunningSomewhere` true.
+    pub(crate) unified_input_poll_interval: Duration,
 }
 
 impl Default for HighStereoTimingConfig {
@@ -54,6 +57,7 @@ impl Default for HighStereoTimingConfig {
             sco_wait_timeout: Duration::from_millis(1500),
             post_sco_settle: Duration::from_millis(60),
             deferred_release_retry_interval: Duration::from_millis(250),
+            unified_input_poll_interval: Duration::from_secs(1),
         }
     }
 }
@@ -621,7 +625,7 @@ impl Worker {
                         input_id,
                         "StereoHFP: another app still holds input IO; deferring btfo=0 without fading"
                     );
-                    self.arm_pending_release_retry(output_id, input_id);
+                    self.arm_pending_release_retry(output_id, input_id, true);
                     return;
                 }
                 input_still_busy = true;
@@ -670,7 +674,7 @@ impl Worker {
                 "StereoHFP: btfo=0 was ignored (still in tsco); restoring SCO volume and retaining ownership"
             );
             self.volume.restore_after_failed_release(output_id, plan);
-            self.arm_pending_release_retry(output_id, input_id);
+            self.arm_pending_release_retry(output_id, input_id, false);
             return;
         }
 
@@ -678,7 +682,12 @@ impl Worker {
         self.volume.complete_release(output_id, plan);
     }
 
-    fn arm_pending_release_retry(&mut self, output_id: u32, input_id: u32) {
+    fn arm_pending_release_retry(
+        &mut self,
+        output_id: u32,
+        input_id: u32,
+        waiting_for_input: bool,
+    ) {
         let unified_device = input_id == output_id;
         let listener = if input_id != 0 {
             let hw = self.hardware.clone();
@@ -709,15 +718,25 @@ impl Worker {
         if let Some(entry) = self.engaged.get_mut(&output_id) {
             entry.pending_release = true;
             entry.retry_listener = listener;
-            entry.retry_attempts += 1;
-            if input_id != 0 && !self.hardware.is_input_running(input_id, unified_device) {
-                schedule_immediate = entry.retry_attempts <= MAX_PENDING_RELEASE_RETRIES;
-            }
-            if !schedule_immediate && entry.retry_attempts <= MAX_PENDING_RELEASE_RETRIES {
+            let input_still_running =
+                input_id != 0 && self.hardware.is_input_running(input_id, unified_device);
+            if waiting_for_input && unified_device && input_still_running {
+                // On a unified device, ongoing playback keeps `IsRunningSomewhere`
+                // true even after another app drops the mic, so keep a low-frequency
+                // input-only poll armed without exhausting btfo retry attempts.
                 entry.next_retry_at =
-                    Some(Instant::now() + self.timing.deferred_release_retry_interval);
+                    Some(Instant::now() + self.timing.unified_input_poll_interval);
             } else {
-                entry.next_retry_at = None;
+                entry.retry_attempts += 1;
+                if input_id != 0 && !input_still_running {
+                    schedule_immediate = entry.retry_attempts <= MAX_PENDING_RELEASE_RETRIES;
+                }
+                if !schedule_immediate && entry.retry_attempts <= MAX_PENDING_RELEASE_RETRIES {
+                    entry.next_retry_at =
+                        Some(Instant::now() + self.timing.deferred_release_retry_interval);
+                } else {
+                    entry.next_retry_at = None;
+                }
             }
         }
         if schedule_immediate {
