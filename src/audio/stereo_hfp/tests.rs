@@ -580,8 +580,9 @@ fn fade_out_on_release_restores_saved_a2dp_volume_if_zero_survives_profile_switc
         h.input_running = true;
     });
     engine.release_lease_sync(OUTPUT_A, "unified busy input");
-    // Hold input longer than 4 retry intervals without any HAL notification.
-    thread::sleep(Duration::from_millis(80));
+    // Hold input well past the finite retry budget (3 * (25ms + 20ms) = 135ms)
+    // without any HAL notification.
+    thread::sleep(Duration::from_millis(220));
     hw.with_headset(OUTPUT_A, |h| {
         assert_eq!(h.profile, BluetoothAudioProfile::Sco.raw());
         h.input_running = false;
@@ -604,7 +605,12 @@ fn fade_out_on_release_restores_saved_a2dp_volume_if_zero_survives_profile_switc
 
 #[test]
 fn ignored_btfo_zero_restores_pre_fade_sco_volume_and_retains_ownership_for_quit() {
-    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.7)]);
+    let hw = MultiHeadsetHardware::new(&[(OUTPUT_A, INPUT_A, 0.5)]);
+    hw.with_headset(OUTPUT_A, |h| {
+        h.left_volume = 0.30;
+        h.right_volume = 0.80;
+        h.virtual_volume = 0.55;
+    });
     let engine = build_engine(hw.clone(), TestSuppression::none());
 
     assert!(matches!(
@@ -612,7 +618,11 @@ fn ignored_btfo_zero_restores_pre_fade_sco_volume_and_retains_ownership_for_quit
         HighStereoEngageOutcome::Engaged { .. }
     ));
     thread::sleep(Duration::from_millis(35));
+    // User manually adjusts SCO volume to centered 0.70 before release fails.
     hw.with_headset(OUTPUT_A, |h| {
+        h.left_volume = 0.70;
+        h.right_volume = 0.70;
+        h.virtual_volume = 0.70;
         h.output_running = true;
         h.ignore_btfo_disable = true;
     });
@@ -621,8 +631,8 @@ fn ignored_btfo_zero_restores_pre_fade_sco_volume_and_retains_ownership_for_quit
     hw.with_headset(OUTPUT_A, |h| {
         assert_eq!(h.profile, BluetoothAudioProfile::Sco.raw());
         assert!(
-            (h.left_volume - 0.7).abs() < 0.02 && (h.right_volume - 0.7).abs() < 0.02,
-            "failed release must restore pre-fade SCO volume, got L={} R={}",
+            (h.left_volume - 0.70).abs() < 0.02 && (h.right_volume - 0.70).abs() < 0.02,
+            "failed release must restore user's pre-fade SCO volume 0.70, not old A2DP (0.30, 0.80), got L={} R={}",
             h.left_volume,
             h.right_volume
         );

@@ -66,6 +66,7 @@ pub(crate) struct StereoHfpReleasePlan {
     generation: u64,
     manual_hfp_volume: Option<f32>,
     pre_fade_sco_volume: Option<f32>,
+    pre_fade_sco_channels: Option<(f32, f32)>,
     is_alive: bool,
 }
 
@@ -381,6 +382,7 @@ impl StereoHfpVolumeController {
                 generation: 0,
                 manual_hfp_volume: None,
                 pre_fade_sco_volume: None,
+                pre_fade_sco_channels: None,
                 is_alive: false,
             };
         }
@@ -388,6 +390,7 @@ impl StereoHfpVolumeController {
             generation: 0,
             manual_hfp_volume: None,
             pre_fade_sco_volume: None,
+            pre_fade_sco_channels: None,
             is_alive: false,
         })
     }
@@ -927,11 +930,19 @@ impl VolumeWorker {
         let current_vol = is_alive
             .then(|| self.read_stable_volume(output_id))
             .flatten();
+        let current_channels = is_alive
+            .then(|| {
+                self.hardware
+                    .get_channel_volume(output_id, 1)
+                    .zip(self.hardware.get_channel_volume(output_id, 2))
+                    .map(|(l, r)| (l.clamp(0.0, 1.0), r.clamp(0.0, 1.0)))
+            })
+            .flatten();
         let current_centered =
             is_alive && SystemAudioVolume::is_balance_centered(self.hardware.as_ref(), output_id);
         let suppressed = self.suppression.is_suppressed(output_id);
 
-        let (gen_id, manual_hfp_volume, fade_start) = {
+        let (gen_id, manual_hfp_volume, fade_start, pre_fade_sco_channels) = {
             let dev = self.devices.entry(output_id).or_default();
             dev.generation = dev.generation.wrapping_add(1);
             let gen_id = dev.generation;
@@ -960,6 +971,9 @@ impl VolumeWorker {
                     manual_hfp_volume = Some(cur);
                     dev.sync_volume_to_a2dp = true;
                     dev.saved_a2dp_volume = Some(cur);
+                    dev.saved_a2dp_channels = (!dev.user_balance_was_centered)
+                        .then_some(current_channels)
+                        .flatten();
                 }
             }
 
@@ -975,7 +989,10 @@ impl VolumeWorker {
             } else {
                 None
             };
-            (gen_id, manual_hfp_volume, fade_start)
+            let pre_fade_channels = fade_start
+                .and_then(|_| (!dev.user_balance_was_centered).then_some(current_channels))
+                .flatten();
+            (gen_id, manual_hfp_volume, fade_start, pre_fade_channels)
         };
 
         let pre_fade_sco_volume = if let Some(start_vol) = fade_start {
@@ -1009,6 +1026,7 @@ impl VolumeWorker {
             generation: gen_id,
             manual_hfp_volume,
             pre_fade_sco_volume,
+            pre_fade_sco_channels,
             is_alive,
         }
     }
@@ -1019,7 +1037,7 @@ impl VolumeWorker {
                 dev.is_faded_out = false;
                 dev.sync_volume_to_a2dp = false;
                 plan.pre_fade_sco_volume
-                    .map(|level| (level, dev.saved_a2dp_channels))
+                    .map(|level| (level, plan.pre_fade_sco_channels))
             }
             _ => None,
         };
